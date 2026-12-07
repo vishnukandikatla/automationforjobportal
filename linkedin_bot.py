@@ -24,7 +24,8 @@ from selenium.webdriver.support.ui import WebDriverWait, Select
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import (
     NoSuchElementException, TimeoutException,
-    ElementNotInteractableException, StaleElementReferenceException
+    ElementNotInteractableException, StaleElementReferenceException,
+    SessionNotCreatedException
 )
 from webdriver_manager.chrome import ChromeDriverManager
 from selenium.webdriver.chrome.service import Service
@@ -60,7 +61,6 @@ def human_type(element, text):
 
 # ─── Browser Setup ────────────────────────────────────────────
 def get_driver():
-    import os
     options = Options()
     options.add_argument("--start-maximized")
     options.add_argument("--disable-blink-features=AutomationControlled")
@@ -68,11 +68,19 @@ def get_driver():
     options.add_experimental_option("useAutomationExtension", False)
     
     # ── PERSISTENT PROFILE TO REMEMBER LOGINS AND FORMS ──
-    user_data_dir = os.path.join(os.getcwd(), "chrome_profile")
+    user_data_dir = str(Path(__file__).resolve().parent / "chrome_profile")
     options.add_argument(f"user-data-dir={user_data_dir}")
 
     service = Service(ChromeDriverManager().install())
-    driver = webdriver.Chrome(service=service, options=options)
+    try:
+        driver = webdriver.Chrome(service=service, options=options)
+    except SessionNotCreatedException:
+        log.error(
+            "Chrome failed to start because another Chrome window/process is already using "
+            f"'{user_data_dir}'. Close that Chrome window (or terminate any leftover bot "
+            "chrome.exe process) and run again."
+        )
+        raise
 
     # Bot detection bypass
     driver.execute_script(
@@ -83,18 +91,41 @@ def get_driver():
 
 # ─── LinkedIn Login ───────────────────────────────────────────
 def linkedin_login(driver):
-    log.info("LinkedIn pe login ho raha hai...")
+    log.info("Checking LinkedIn session...")
     driver.get("https://www.linkedin.com/login")
-    
-    print("\n" + "="*60)
-    print("🤖 [ACTION REQUIRED] 🤖")
-    print("Please login manually in the Chrome window if you aren't already.")
-    print("If it asks for OTP or Captcha, please complete it.")
-    input("👉 Press ENTER here in the terminal when you are fully logged in... ")
-    print("="*60 + "\n")
-    
-    log.info("✅ Proceeding with job application engine...")
-    return True
+    sleep(2, 3)
+
+    current_url = driver.current_url.lower()
+    if not any(k in current_url for k in ("login", "checkpoint", "challenge", "authwall")):
+        log.info("✅ Already logged in via Chrome profile. Proceeding...")
+        return True
+
+    email = config.LINKEDIN.get("email", "").strip()
+    password = config.LINKEDIN.get("password", "").strip()
+    if "login" in current_url and email and password and "example.com" not in email:
+        try:
+            wait = WebDriverWait(driver, 10)
+            user_input = wait.until(EC.presence_of_element_located((By.ID, "username")))
+            pass_input = driver.find_element(By.ID, "password")
+            human_type(user_input, email)
+            human_type(pass_input, password)
+            driver.find_element(By.CSS_SELECTOR, "button[type='submit']").click()
+            sleep(3, 5)
+            current_url = driver.current_url.lower()
+        except Exception as e:
+            log.error(f"Auto-login failed: {e}")
+            return False
+
+    if any(k in current_url for k in ("checkpoint", "challenge", "captcha")):
+        log.error("⚠️ LinkedIn requested OTP/Captcha verification. Please sign in via Chrome and rerun.")
+        return False
+
+    if not any(k in current_url for k in ("login", "authwall")):
+        log.info("✅ Proceeding with job application engine...")
+        return True
+
+    log.error("LinkedIn login did not complete.")
+    return False
 
 
 # ─── Search Jobs ──────────────────────────────────────────────
@@ -414,8 +445,8 @@ def run_linkedin_bot():
     try:
         # Login
         if not linkedin_login(driver):
-            log.error("Login failed. Ruk ke manually login karo phir restart karo.")
-            input("Press Enter after manual login...")
+            log.error("Login failed. Exiting so you can sign in and restart.")
+            return
 
         # Har keyword ke liye jobs search karo
         for keyword in config.SEARCH["keywords"]:
